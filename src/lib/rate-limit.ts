@@ -1,48 +1,26 @@
 /**
- * 公開デモ用の回数制限（2026-09-20 追加）
+ * 公開デモ用の回数制限（2026-09-20 追加・2026-12-24 数え方を作り直し）
  * ------------------------------------------------------------------
  * 目的＝`/api/chat` `/api/summarize` が無制限に叩かれて Anthropic API 代が
- *       青天井になるのを防ぐ（このデモの API キーは Hiro の財布から出とる）。
+ *       青天井になるのを防ぐ。
  *
- * 実装の型＝**追加サービス無し**（KV / Durable Object / Upstash 等の契約が要らん形）。
- *   ① モジュールスコープのメモリ（同一 isolate 内で即効・0ms）
- *   ② Cloudflare Cache API（`caches.default`）＝同一 colo 内なら isolate をまたいで残る
- *   ①②の大きい方を採用＝どちらかが消えても緩くならん側に倒す。
+ * 実装の型＝席は src/lib/seats.ts の takeSeats() で、読んでから書くまでに await を挟まずに取る。
+ *   Workers ＝ Durable Object（src/lib/rate-limiter-do.ts）の1か所で数える。isolate・拠点が分かれても同じ数を見る。
+ *   Node（`npm run dev`・`npm start`）＝1つのプロセスだけなのでメモリで数える。
+ *   Durable Object が使えない時は通さない（利用料を守る側に倒す）。
  *
- * ⚠️ 限界（正直に書いとく）＝Cache API は colo（データセンタ）単位。
- *    世界中の colo から同時に叩かれると「1日300回 × colo 数」まで通りうる。
- *    ★最後の砦は Anthropic Console の月額上限 $10（2026-06-28 Hiro 設定済み）。
- *    もっと厳密にやるなら Workers の ratelimit binding（GA・無料・ただし period は
- *    10秒 or 60秒のみ＝日次が作れん）か Durable Object。今は要らん。
+ * 前の形（メモリ＋Cache API）は、数を読む → await → 足して書く、だった。鍵が無い時は1本がすぐ返るので
+ * 並べて撃っても守れているように見えたが、鍵を入れて AI の返事を待つ形にすると全部通った（150本中150本）。
  *
- * ★数値を変えたいときは下の LIMITS だけ触る。
+ * これとは別に、Anthropic Console の月額上限も設定しておく。
+ * 数値を変えるときは src/lib/limits.ts だけ触る。
  */
+import { getCloudflareContext } from "@opennextjs/cloudflare";
+import type { BadInput } from "./api-input";
+import { LIMITS } from "./limits";
+import { takeSeats, type Seat } from "./seats";
 
-/** 🔴 ここが定数の置き場＝制限値を変えるときはここだけ触る */
-export const LIMITS = {
-  /** 同一 IP：1分あたりの AI API 呼び出し回数 */
-  IP_PER_MINUTE: 10,
-  /** 同一 IP：1日あたりの AI API 呼び出し回数 */
-  IP_PER_DAY: 50,
-  /** デモ全体：1日あたりの AI API 呼び出し回数（＝Hiro の財布の天井） */
-  GLOBAL_PER_DAY: 300,
-  /** 1メッセージ（ユーザー入力）の最大文字数 */
-  MAX_INPUT_CHARS: 2000,
-  /** チャット履歴として受け付ける最大メッセージ数 */
-  MAX_HISTORY_MESSAGES: 20,
-  /** AI 側の発話として受け付ける最大文字数（max_tokens 1200 の実測を超える余裕を持たす） */
-  MAX_ASSISTANT_CHARS: 8000,
-  /** 1リクエストで受け付ける本文の合計文字数 */
-  MAX_TOTAL_CHARS: 30000,
-  /** 文脈データ（ContextPack / 月次データ）の配列上限＝プロンプト肥大＝トークン代の防波堤 */
-  MAX_CONTEXT_MONTHS: 60,
-  MAX_CONTEXT_CHANNELS: 30,
-  MAX_CONTEXT_PRODUCTS: 20,
-  /** 商品名・チャネル名など1項目あたりの最大文字数 */
-  MAX_FIELD_CHARS: 120,
-} as const;
-
-/** 日次ウィンドウの区切りを日本時間の 0:00 に合わせる（UTC 0:00 ＝ JST 9:00 やと分かりにくい） */
+/** 日次ウィンドウの区切りを日本時間の 0:00 に合わせる（UTC 0:00 ＝ JST 9:00 だと分かりにくい） */
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const MINUTE_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -64,10 +42,14 @@ export type RateLimitVerdict =
   | { ok: true }
   | { ok: false; rule: Rule; retryAfterSec: number };
 
-// ---------------------------------------------------------------- ① メモリ
+// ------------------------------------------------------------ 数の置き場
 
-type MemoryEntry = { count: number; resetAt: number };
-const memory = new Map<string, MemoryEntry>();
+/** Node ではここが正本。Workers では「もう埋まった」と分かった枠だけを覚える（止めた相手のために毎回 Durable Object を呼ばない） */
+const memory = new Map<string, { count: number; resetAt: number }>();
+const memoryStore = {
+  get: (key: string) => memory.get(key)?.count ?? 0,
+  set: (key: string, count: number, resetAt: number) => void memory.set(key, { count, resetAt }),
+};
 
 function sweepMemory(now: number): void {
   if (memory.size < 2000) return;
@@ -76,105 +58,63 @@ function sweepMemory(now: number): void {
   }
 }
 
-// ------------------------------------------------- ② Cloudflare Cache API
-
-type CacheLike = {
-  match(request: Request): Promise<Response | undefined>;
-  put(request: Request, response: Response): Promise<void>;
+type LimiterNamespace = {
+  idFromName(name: string): unknown;
+  get(id: unknown): { take(seats: Seat[]): Promise<number> };
 };
 
-/** Workers 以外（`next dev` の Node ランタイム等）では undefined ＝①のメモリだけで動く */
-function edgeCache(): CacheLike | null {
-  try {
-    const c = (globalThis as unknown as { caches?: { default?: CacheLike } }).caches;
-    return c?.default ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/** Cache API のキーは「実在せん自ドメイン風の URL」にする（外から踏めん・衝突せん） */
-function cacheRequest(bucketKey: string): Request {
-  return new Request(
-    `https://rate-limit.sales-report-app.invalid/${encodeURIComponent(bucketKey)}`,
-    { method: "GET" },
-  );
-}
-
-async function cacheRead(bucketKey: string): Promise<number> {
-  const cache = edgeCache();
-  if (!cache) return 0;
-  try {
-    const hit = await cache.match(cacheRequest(bucketKey));
-    if (!hit) return 0;
-    const n = Number((await hit.text()).trim());
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch {
-    return 0;
-  }
-}
-
-async function cacheWrite(bucketKey: string, count: number, ttlSec: number): Promise<void> {
-  const cache = edgeCache();
-  if (!cache) return;
-  try {
-    await cache.put(
-      cacheRequest(bucketKey),
-      new Response(String(count), {
-        headers: {
-          "Content-Type": "text/plain",
-          "Cache-Control": `max-age=${Math.max(1, Math.ceil(ttlSec))}`,
-        },
-      }),
-    );
-  } catch {
-    /* Cache API が使えん環境＝①のメモリだけで動く（黙って続行） */
-  }
+/** Workers の時だけ Durable Object を返す。Node では null＝メモリで数える */
+function limiterNamespace(): LimiterNamespace | null {
+  // 環境（getCloudflareContext）の有る無しで見ると、手元に偽の環境を入れた時に、動かない Durable Object を呼んでしまう
+  // ＝動いている場所の名前で見分ける
+  if (globalThis.navigator?.userAgent !== "Cloudflare-Workers") return null;
+  const env = getCloudflareContext().env as { RATE_LIMITER?: LimiterNamespace };
+  if (!env.RATE_LIMITER) throw new Error("wrangler.jsonc に RATE_LIMITER が無い");
+  return env.RATE_LIMITER;
 }
 
 // ------------------------------------------------------------ 本体
 
-/** 固定ウィンドウ方式。全ルールを先に見てから、通る時だけまとめて加算する */
+/** Durable Object が使えない時の一言（通さない） */
+const UNAVAILABLE: Rule = {
+  name: "unavailable",
+  scope: "all",
+  windowMs: MINUTE_MS,
+  offsetMs: 0,
+  limit: 0,
+  message: "ただいまAI機能を受け付けられません。1分ほど待ってからもう一度お試しください。",
+};
+
+/** 固定ウィンドウ方式。全部の枠に空きがある時だけ、まとめて1つずつ取る */
 async function consume(rules: Rule[]): Promise<RateLimitVerdict> {
   const now = Date.now();
-
-  const states = await Promise.all(
-    rules.map(async (rule) => {
-      const shifted = now + rule.offsetMs;
-      const windowStart = Math.floor(shifted / rule.windowMs) * rule.windowMs - rule.offsetMs;
-      const resetAt = windowStart + rule.windowMs;
-      const key = `${rule.name}|${rule.scope}|${windowStart}`;
-
-      const mem = memory.get(key);
-      const memCount = mem && mem.resetAt > now ? mem.count : 0;
-      const cacheCount = await cacheRead(key);
-
-      return { rule, key, resetAt, count: Math.max(memCount, cacheCount) };
-    }),
-  );
-
-  const over = states.find((s) => s.count >= s.rule.limit);
-  if (over) {
-    return {
-      ok: false,
-      rule: over.rule,
-      retryAfterSec: Math.max(1, Math.ceil((over.resetAt - now) / 1000)),
-    };
-  }
-
-  await Promise.all(
-    states.map(async (s) => {
-      const next = s.count + 1;
-      memory.set(s.key, { count: next, resetAt: s.resetAt });
-      await cacheWrite(s.key, next, (s.resetAt - now) / 1000);
-    }),
-  );
-
   sweepMemory(now);
-  return { ok: true };
+  const seats: Seat[] = rules.map((rule) => {
+    const windowStart = Math.floor((now + rule.offsetMs) / rule.windowMs) * rule.windowMs - rule.offsetMs;
+    return { key: `${rule.name}|${rule.scope}|${windowStart}`, limit: rule.limit, resetAt: windowStart + rule.windowMs };
+  });
+
+  let full: number;
+  try {
+    const ns = limiterNamespace();
+    if (!ns) {
+      full = takeSeats(memoryStore, seats);
+    } else {
+      full = seats.findIndex((s) => memoryStore.get(s.key) >= s.limit);
+      if (full < 0) {
+        full = await ns.get(ns.idFromName("all")).take(seats);
+        if (full >= 0) memoryStore.set(seats[full].key, seats[full].limit, seats[full].resetAt);
+      }
+    }
+  } catch (e) {
+    console.error("回数制限が使えない", e);
+    return { ok: false, rule: UNAVAILABLE, retryAfterSec: 60 };
+  }
+  if (full < 0) return { ok: true };
+  return { ok: false, rule: rules[full], retryAfterSec: Math.max(1, Math.ceil((seats[full].resetAt - now) / 1000)) };
 }
 
-/** Cloudflare が付ける実クライアント IP。取れん時は "unknown"（全員1バケット＝安全側） */
+/** Cloudflare が付ける実クライアント IP。取れない時は "unknown"（全員1バケット＝安全側） */
 export function clientIp(req: Request): string {
   const h = req.headers;
   const cf = h.get("cf-connecting-ip");
@@ -187,9 +127,19 @@ export function clientIp(req: Request): string {
   return h.get("x-real-ip")?.trim() || "unknown";
 }
 
+/** 回数を数える単位。IPv6 は先頭 /64（同じ回線の中でアドレスを替えて上限を越えられないように）。IPv4 はそのまま */
+export function ipBucket(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const [head, tail = ""] = ip.toLowerCase().split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const full = ip.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+  return full.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, "")).join(":") + "::/64";
+}
+
 /** AI を呼ぶ手前で1回だけ呼ぶ。通れば内部カウンタが +1 される */
 export async function checkRateLimit(req: Request): Promise<RateLimitVerdict> {
-  const ip = clientIp(req);
+  const ip = ipBucket(clientIp(req));
   return consume([
     {
       name: "ip-minute",
@@ -243,79 +193,14 @@ export function rateLimitTextResponse(v: Extract<RateLimitVerdict, { ok: false }
   });
 }
 
-// ------------------------------------------------- 入力長のガード（トークン代の防波堤）
-
-export type InvalidInput = { message: string };
-
-export function badRequestJson(err: InvalidInput): Response {
-  return Response.json({ error: err.message }, { status: 400, headers: { "Cache-Control": "no-store" } });
+/** 400（形が違う・長すぎる）と 413（本文が大きすぎる） */
+export function badRequestJson(err: BadInput): Response {
+  return Response.json({ error: err.message }, { status: err.status, headers: { "Cache-Control": "no-store" } });
 }
 
-export function badRequestText(err: InvalidInput): Response {
+export function badRequestText(err: BadInput): Response {
   return new Response(err.message, {
-    status: 400,
+    status: err.status,
     headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
   });
-}
-
-/** 文字列を安全側に丸める（undefined / 数値 / 長すぎ を吸収） */
-export function trimField(v: unknown, max: number = LIMITS.MAX_FIELD_CHARS): string {
-  if (typeof v !== "string") return String(v ?? "").slice(0, max);
-  return v.length > max ? `${v.slice(0, max)}…` : v;
-}
-
-/** チャットの messages を検査。問題なければ null */
-export function validateChatMessages(
-  messages: { role: string; content: unknown }[],
-): InvalidInput | null {
-  if (messages.length > LIMITS.MAX_HISTORY_MESSAGES) {
-    return {
-      message: `会話が長くなりすぎました（${LIMITS.MAX_HISTORY_MESSAGES}往復まで）。チャットを開き直してからお試しください。`,
-    };
-  }
-  let total = 0;
-  for (const m of messages) {
-    const content = typeof m.content === "string" ? m.content : "";
-    total += content.length;
-    if (m.role === "user" && content.length > LIMITS.MAX_INPUT_CHARS) {
-      return {
-        message: `ご質問が長すぎます（1回あたり${LIMITS.MAX_INPUT_CHARS.toLocaleString("ja-JP")}文字まで）。現在 ${content.length.toLocaleString("ja-JP")} 文字です。短く分けてお送りください。`,
-      };
-    }
-    if (m.role !== "user" && content.length > LIMITS.MAX_ASSISTANT_CHARS) {
-      return { message: "送信されたデータが不正です。チャットを開き直してからお試しください。" };
-    }
-  }
-  if (total > LIMITS.MAX_TOTAL_CHARS) {
-    return {
-      message: `会話が長くなりすぎました（合計${LIMITS.MAX_TOTAL_CHARS.toLocaleString("ja-JP")}文字まで）。チャットを開き直してからお試しください。`,
-    };
-  }
-  return null;
-}
-
-/** 配列の長さと文字列長を検査（月次データ・文脈データ共通）。問題なければ null */
-export function validateTabularInput(
-  arrays: { label: string; value: unknown; max: number }[],
-  strings: { label: string; value: unknown }[],
-): InvalidInput | null {
-  for (const a of arrays) {
-    if (a.value === undefined || a.value === null) continue;
-    if (!Array.isArray(a.value)) {
-      return { message: "送信されたデータの形式が正しくありません。" };
-    }
-    if (a.value.length > a.max) {
-      return {
-        message: `${a.label}の件数が上限（${a.max}件）を超えています。件数を絞ってお試しください。`,
-      };
-    }
-  }
-  for (const s of strings) {
-    if (typeof s.value === "string" && s.value.length > LIMITS.MAX_INPUT_CHARS) {
-      return {
-        message: `${s.label}が長すぎます（${LIMITS.MAX_INPUT_CHARS.toLocaleString("ja-JP")}文字まで）。現在 ${s.value.length.toLocaleString("ja-JP")} 文字です。`,
-      };
-    }
-  }
-  return null;
 }

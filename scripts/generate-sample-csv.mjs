@@ -68,14 +68,14 @@ function generate() {
   const rows = [];
   rows.push(["日付", "チャネル", "SKU", "商品名", "カテゴリ", "数量", "単価", "売上"].join(","));
 
-  // 2025-07 から 2026-06 までの12ヶ月。前年同月比デモのため広めに取る。
+  // 2024-07 から 2026-06 までの24ヶ月＝直近12ヶ月（最新月とレポートの既定の月）で前年同月比が出る・それより前の月は前年が無いので「データなし」のまま（12ヶ月だと「比較対象月のデータなし」になっていた）。
   const months = [];
-  for (let i = 0; i < 12; i++) {
-    const d = new Date(2025, 6 + i, 1);
+  for (let i = 0; i < 24; i++) {
+    const d = new Date(2024, 6 + i, 1);
     months.push({ year: d.getFullYear(), month: d.getMonth() + 1 });
   }
 
-  // 全体トレンド：12ヶ月で緩やかに右肩上がり（+1%/月くらい）。
+  // 全体トレンド：24ヶ月で緩やかに右肩上がり（+1%/月くらい）。
   let monthIdx = 0;
   for (const { year, month } of months) {
     const trend = 1 + monthIdx * 0.012;

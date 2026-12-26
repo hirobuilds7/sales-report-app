@@ -9,11 +9,22 @@ import {
   YAxis,
   Tooltip,
 } from "recharts";
-import { formatYen } from "@/lib/aggregate";
+import { formatAxisYen, formatYen } from "@/lib/aggregate";
 
 type Datum = { label: string; revenue: number };
 
-export default function RevenueTrendChart({ data }: { data: Datum[] }) {
+export default function RevenueTrendChart({ data, unit }: { data: Datum[]; unit: "か月" | "日" }) {
+  const largest = data.reduce((m, d) => Math.max(m, Math.abs(d.revenue)), 0);
+  // 1つだけでは線にならない＝点が1つ浮いた絵の代わりに、額を字で出す
+  if (data.length === 1) {
+    return (
+      <div className="flex min-h-40 flex-col lg:min-h-72 items-center justify-center gap-1 text-center">
+        <p className="text-sm text-slate-600">{data[0].label}</p>
+        <p className="text-2xl font-bold text-slate-900">{formatYen(data[0].revenue)}</p>
+        <p className="text-xs text-slate-500">2{unit}分以上のデータがあると、推移のグラフが出ます。</p>
+      </div>
+    );
+  }
   return (
     <div className="h-72 w-full">
       <ResponsiveContainer width="100%" height="100%">
@@ -24,12 +35,13 @@ export default function RevenueTrendChart({ data }: { data: Datum[] }) {
               <stop offset="100%" stopColor="#2563eb" stopOpacity={0} />
             </linearGradient>
           </defs>
-          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+          {/* 縦線は月の字とずれた所に立つので出さない。字の真上に印（tickLine）を出す */}
+          <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="#e2e8f0" />
           <XAxis
             dataKey="label"
             stroke="#64748b"
             tick={{ fontSize: 12 }}
-            tickLine={false}
+            tickLine={{ stroke: "#94a3b8" }}
             axisLine={{ stroke: "#cbd5e1" }}
           />
           <YAxis
@@ -37,11 +49,7 @@ export default function RevenueTrendChart({ data }: { data: Datum[] }) {
             tick={{ fontSize: 12 }}
             tickLine={false}
             axisLine={{ stroke: "#cbd5e1" }}
-            tickFormatter={(v: number) => {
-              if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
-              if (v >= 1_000) return `${Math.round(v / 1_000)}k`;
-              return String(v);
-            }}
+            tickFormatter={(v: number) => formatAxisYen(v, largest)}
           />
           <Tooltip
             contentStyle={{
@@ -55,6 +63,7 @@ export default function RevenueTrendChart({ data }: { data: Datum[] }) {
           <Area
             type="monotone"
             dataKey="revenue"
+            name="売上"
             stroke="#2563eb"
             strokeWidth={2}
             fill="url(#revFill)"

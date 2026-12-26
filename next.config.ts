@@ -1,12 +1,7 @@
 import type { NextConfig } from "next";
 
-const nextConfig: NextConfig = {
-  /* config options here */
-};
+// OpenNext の initOpenNextCloudflareForDev() は呼ばん＝手元の Node で使う Cloudflare のバインディングが無い
+// （回数制限の Durable Object は手元の偽の環境では動かず、`next build` のたびに警告が出る）。
+const nextConfig: NextConfig = {};
 
 export default nextConfig;
-
-// Cloudflare Workers（OpenNext）向け＝`next dev` 中に Cloudflare のバインディングを使えるようにする。
-// 公式手順: https://opennext.js.org/cloudflare/get-started
-import { initOpenNextCloudflareForDev } from "@opennextjs/cloudflare";
-initOpenNextCloudflareForDev();

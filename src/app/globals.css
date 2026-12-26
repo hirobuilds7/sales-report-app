@@ -22,3 +22,9 @@ body {
     ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Hiragino Kaku Gothic ProN",
     "Hiragino Sans", "Meiryo", sans-serif;
 }
+
+/* 終わりの1〜2字だけが次の行に落ちないように */
+p,
+td {
+  text-wrap: pretty;
+}
